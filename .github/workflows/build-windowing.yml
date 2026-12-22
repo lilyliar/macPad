@@ -1,0 +1,57 @@
+name: Build MacWSWindowing
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install tools & Theos
+        run: |
+          brew install make ldid
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          curl -fsSL https://github.com/theos/sdks/releases/download/master-146e41f/iPhoneOS16.5.sdk.tar.xz \
+            | tar -xJf - -C "$HOME/theos/sdks"
+
+      - name: Build and verify MacWSWindowing (Apple ld64)
+        env:
+          THEOS: ${{ runner.home }}/theos
+        run: |
+          set -e
+          mkdir -p out
+          python3 misc/macws_artifact_contract.py snapshot \
+            --root . --manifest /tmp/source_snapshot.json
+
+          gmake -C MacWSWindowing clean all \
+            FINALPACKAGE=1 STRIP=0 OPTFLAG=-O2 \
+            THEOS_PACKAGE_SCHEME=rootless GO_EASY_ON_ME=1
+
+          BUILT="MacWSWindowing/.theos/obj/MacWSWindowing.dylib"
+          dyld_info -arch arm64e -fixups "$BUILT" > /tmp/fixups.txt
+          cf_count=$(awk '$2 == "__cfstring" && $4 == "auth-bind" && /key=DA/ { c++ } END { print c+0 }' /tmp/fixups.txt)
+          plain_count=$(awk '$2 == "__cfstring" && $4 == "bind" { c++ } END { print c+0 }' /tmp/fixups.txt)
+          echo "auth-bind(DA)=$cf_count plain-bind=$plain_count"
+          test "$cf_count" -ge 1 -a "$plain_count" -eq 0
+
+          otool -L "$BUILT" | tee /tmp/otool.txt
+          ! grep -q $'\t/Library/' /tmp/otool.txt
+          grep -q $'\t@rpath/CydiaSubstrate.framework/CydiaSubstrate ' /tmp/otool.txt
+
+          python3 misc/macws_artifact_contract.py create \
+            --root . --binary "$BUILT" \
+            --manifest out/MacWSWindowing.build.json \
+            --source-snapshot /tmp/source_snapshot.json
+
+          cp "$BUILT" out/MacWSWindowing.dylib
+          (cd out && shasum -a 256 MacWSWindowing.dylib > MacWSWindowing.sha256)
+          ls -lh out/
+
+      - name: Upload verified artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macws-windowing-apple-ld64
+          path: out/
